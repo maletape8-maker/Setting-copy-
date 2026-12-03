@@ -11,9 +11,13 @@ on:
         required: false
         default: ""
       motif:
-        description: "Mots a chercher dans les noms d'objets (regex)"
+        description: "Mots a chercher (regex)"
         required: false
-        default: "music|musique|sound|audio"
+        default: "music|musique|sfx|settings"
+      exclure:
+        description: "Mots a ignorer (regex)"
+        required: false
+        default: "soundwave|ripple"
 permissions:
   contents: read
 jobs:
@@ -56,12 +60,17 @@ jobs:
       - name: Inspecter
         env:
           PATTERN: ${{ inputs.motif }}
+          EXCLUDE: ${{ inputs.exclure }}
         run: |
           pip install UnityPy
           cat > inspect_music.py <<'PYEOF'
           import os, re, sys, zipfile, struct
           PAT = re.compile(os.environ.get('PATTERN') or r'music|musique|sound|audio', re.I)
-          MAX_MATCHES = 30
+          EXC = re.compile(os.environ.get('EXCLUDE') or r'soundwave|ripple', re.I)
+          MAX_DESC = 25
+          MAX_MB = 15
+          LISTE = []
+          COUNT = {'desc': 0, 'mb': 0}
           def i32(b, p):
               return struct.unpack_from('<i', b, p)[0]
           def i64(b, p):
@@ -80,7 +89,6 @@ jobs:
               kids = [struct.unpack_from('<iq', b, 56 + 12 * k) for k in range(n)]
               father = struct.unpack_from('<iq', b, 56 + 12 * n)
               return kids, father
-          TOTAL = [0]
           def scan(env, label):
               sfs = [a for a in (getattr(env, 'assets', None) or []) if hasattr(a, 'objects')]
               if not sfs and getattr(env, 'file', None) is not None and hasattr(env.file, 'objects'):
@@ -133,29 +141,51 @@ jobs:
                                   if f == 0 and pid in objs:
                                       describe(i64(objs[pid].get_raw_data(), 4), depth - 1, indent + 4)
                   for pid, o in list(objs.items()):
-                      if TOTAL[0] >= MAX_MATCHES:
-                          return
-                      if o.type.name != 'GameObject':
-                          continue
-                      try:
-                          nm = o.peek_name()
-                      except Exception:
-                          continue
-                      if not PAT.search(nm or ''):
-                          continue
-                      TOTAL[0] += 1
-                      log('=' * 70)
-                      log('TROUVE dans', fname)
-                      describe(pid, 2, 0)
-                      tr = [p for f, p in go_comps(pid) if f == 0 and p in objs and objs[p].type.name in ('Transform', 'RectTransform')]
-                      if tr:
-                          t = tparse(objs[tr[0]].get_raw_data())
-                          if t and t[1][1] in objs:
-                              pb = objs[t[1][1]].get_raw_data()
-                              tp = tparse(pb)
-                              pg = i64(pb, 4)
-                              sib = [gname(i64(objs[p].get_raw_data(), 4)) for f, p in (tp[0] if tp else []) if f == 0 and p in objs]
-                              log('  PARENT : "%s" (id %d) ; enfants du parent : %s' % (gname(pg), pg, sib))
+                      tn = o.type.name
+                      if tn == 'GameObject':
+                          try:
+                              nm = o.peek_name()
+                          except Exception:
+                              continue
+                          if not PAT.search(nm or '') or EXC.search(nm or ''):
+                              continue
+                          if len(LISTE) < 400:
+                              LISTE.append('%s | GO "%s" (id %d)' % (fname, nm, pid))
+                          if COUNT['desc'] >= MAX_DESC:
+                              continue
+                          COUNT['desc'] += 1
+                          log('=' * 70)
+                          log('NOM TROUVE dans', fname)
+                          describe(pid, 2, 0)
+                          tr = [p for f, p in go_comps(pid) if f == 0 and p in objs and objs[p].type.name in ('Transform', 'RectTransform')]
+                          if tr:
+                              t = tparse(objs[tr[0]].get_raw_data())
+                              if t and t[1][1] in objs:
+                                  pb = objs[t[1][1]].get_raw_data()
+                                  tp = tparse(pb)
+                                  pg = i64(pb, 4)
+                                  sib = [gname(i64(objs[p].get_raw_data(), 4)) for f, p in (tp[0] if tp else []) if f == 0 and p in objs]
+                                  log('  PARENT : "%s" (id %d) ; enfants du parent : %s' % (gname(pg), pg, sib))
+                      elif tn == 'MonoBehaviour':
+                          try:
+                              rb = o.get_raw_data()
+                          except Exception:
+                              continue
+                          body = rb[28:].decode('latin-1')
+                          m = PAT.search(body)
+                          if not m or EXC.search(body):
+                              continue
+                          owner = i64(rb, 4)
+                          if owner not in objs:
+                              continue
+                          if len(LISTE) < 400:
+                              LISTE.append('%s | texte dans MonoBehaviour id %d (objet "%s") : %s' % (fname, pid, gname(owner), strings(rb[28:])[:4]))
+                          if COUNT['mb'] >= MAX_MB:
+                              continue
+                          COUNT['mb'] += 1
+                          log('=' * 70)
+                          log('TEXTE TROUVE dans', fname, '(MonoBehaviour id %d)' % pid)
+                          describe(owner, 1, 0)
           def main():
               import UnityPy
               z = zipfile.ZipFile('game.bin')
@@ -190,10 +220,10 @@ jobs:
                   except Exception as e:
                       log('(illisible : %s : %r)' % (rel, e))
                   os.remove(p)
-                  if TOTAL[0] >= MAX_MATCHES:
-                      break
               log('=' * 70)
-              log('%d objet(s) trouve(s).' % TOTAL[0])
+              log('LISTE COMPLETE (%d lignes max 400) :' % len(LISTE))
+              for l in LISTE:
+                  log(l)
               OUT.close()
           if __name__ == '__main__':
               main()
